@@ -1,117 +1,124 @@
-# A validation set that was 99.1% fake — and the detector that couldn't tell
+# validation split contamination in a TinyStories training run
 
-A 4.3M-parameter decoder-only transformer trained from random initialisation on TinyStories
-(PyTorch, no pretrained weights), plus a controlled experiment on how the data pipeline is built.
+I trained a 4.3M parameter transformer on TinyStories and found the validation split was built at
+the wrong granularity. 99.14% of validation items came from a story the model also trained on. A
+standard n-gram contamination detector reported 0.146% on the same data.
 
-![headline](plots/headline.png)
+![three panels: contamination rates, end-of-story token costs, controlled loss difference](plots/headline.png)
 
-**Short version.** Building the train/val split at the wrong granularity contaminated **99.14%** of
-the validation set, while the standard n-gram contamination detector reported **0.15%** — a clean
-bill of health for the same data. On identical held-out text, the leakage was worth
-**−0.139 nats/token** (z = −7.4). The model also never learned what "end of story" means: it found
-a mid-story paragraph break **1.1x** as likely to be an ending as a real ending, against **4.7x**
-for a correctly-trained model.
+Model: 4,305,408 parameters, 4 layers, 512 context, 4000 token BPE vocabulary, 20M training tokens,
+one RTX 4060 Laptop, seed 42.
 
----
+## what went wrong
 
-## 1. The bug
+The downloader wrote one Hugging Face example per line. A TinyStories example contains several
+paragraphs separated by blank lines, so writing it per line did not preserve story boundaries. The
+preparation script then split the file on newlines and treated each paragraph as a story.
 
-The pipeline treated a **line** as a story. A TinyStories example is multi-paragraph, so:
+That had two effects.
 
-1. the 95/5 split happened at *paragraph* level — the paragraphs of one story landed on both
-   sides of the split, and
-2. an end-of-story token was emitted after every *paragraph*, teaching the model that stories are
-   ~42 tokens long instead of ~230.
+The 95/5 split happened at paragraph level, so paragraphs from one story ended up on both sides of
+it.
 
-| | leaky (as commonly written) | clean (fixed) |
+An end-of-story token was appended after every paragraph, so the model was trained to believe
+stories end after about 42 tokens instead of about 230.
+
+| | leaky split | clean split |
 |---|---|---|
-| val items from a story also in train | **99.14%** (26,742 / 26,973) | **0.0%** (0 / 5,000) |
-| val 16-token windows verbatim in train | 0.146% | 0.159% |
-| val tokens per EOS | 41.6 | 229.0 |
+| validation items whose source story is in train | 99.14% (26,742 / 26,973) | 0.00% (0 / 5,000) |
+| validation 16-token windows verbatim in train | 0.146% | 0.159% |
+| validation tokens per end-of-story token | 41.6 | 229.0 |
 | mean tokens per item | 41.8 | 229.9 |
 
-**The middle row is the point.** Verbatim n-gram overlap is 0.146% vs 0.159% — the two pipelines
-are indistinguishable to standard dedup tooling. The leak is not *copied* text, it is *adjacent*
-text: a validation paragraph is not duplicated into train, its **sibling paragraphs** are. Dedup
-tools find copies. This bug leaks context, characters and plot, none of which appear verbatim.
+The second row is the part worth keeping. On verbatim overlap the two pipelines are
+indistinguishable, 0.146% against 0.159%. Nothing was copied between the halves; the sibling
+paragraphs of each validation story were in the training half. N-gram deduplication looks for
+copied text and does not find adjacency, so a clean report from it does not show the split is
+clean.
 
-A clean n-gram report is not evidence that a document-level split is clean.
+## what the model learned
 
-## 2. What the model learned instead
+Cost in nats of an end-of-story token at two positions, lower meaning the model expected a story
+to end there:
 
-Per-token cost of an end-of-story token — lower means "this looks like an ending":
-
-| model | at a real story end | at a mid-story paragraph break | ratio |
+| model | real story end | mid-story paragraph break | ratio |
 |---|---|---|---|
-| clean | 0.87 | 4.08 | **4.7x** |
-| leaky | 0.63 | 0.66 | **1.1x** |
+| clean | 0.87 | 4.08 | 4.7x |
+| leaky | 0.63 | 0.66 | 1.1x |
 
-The clean model is ~3.2 nats more surprised by an ending mid-story than at the end. The leaky
-model is equally unsurprised by both: for it, a paragraph break and a story end are the same
-event. That ratio needs no cross-model comparison, no seed spread, and no statistics.
+The clean model is about 3.2 nats more surprised by an ending in the middle of a story than at the
+end. The leaky model is not surprised by either, so it never learned the difference. This
+comparison needs no statistical test, and the generated samples show it: the leaky model stops
+after one paragraph.
 
-## 3. The damage, measured on identical text
+## the size of the effect
 
-Comparing the two arms' validation losses directly is invalid — they are scored on different
-text distributions (paragraphs vs whole stories, EOS every 42 vs 229 tokens), and most of that
-gap is the clean model being graded on harder-per-token text.
+Comparing the two arms' validation losses directly does not work. They are scored on different
+text: paragraphs with an end-of-story token every 42 tokens, against whole stories with one every
+229. Most of the gap that comes out is the clean model being graded on harder text.
 
-The controlled test scores **the same held-out stories twice**, from the same text tokens: once as
-whole stories, once with an EOS at every paragraph break. Text tokens only, so EOS density cannot
-move the metric.
+The controlled test scores the same held-out stories twice from the same text tokens, once as
+whole stories and once with an end-of-story token at each paragraph break. The metric counts text
+tokens only, so the number of end-of-story tokens cannot move it.
 
 ```
 delta(model) = loss(paragraphs) - loss(whole stories)
-    leaky: -0.1237        clean: +0.0155
-DiD = -0.1392 nats   (SE 0.0189, z = -7.36)
+    leaky: -0.1259          clean: +0.0151
+difference-in-differences = -0.1410 nats   (SE 0.0188, z = -7.50)
 ```
 
-The leaky model gets **13.9% nats/token better** than the clean model when the text is chopped into
-paragraphs. That is leakage, isolated from format and from model capacity.
+The leaky model gains 0.14 nats per token more than the clean model when the text is broken at
+paragraphs. Three independent reruns gave -0.1392, -0.1407 and -0.1410, a spread of 0.002 nats.
+Restricting to stories neither model saw left it at -0.1407, so memorisation is not the
+explanation.
 
-**Controls.** Re-run on stories neither model ever saw, the DiD is unchanged (−0.1392 → −0.1389,
-z = −7.27), so it is not a memorisation artefact — and the clean model is still better on whole
-story text by ~0.11 nats in both splits, so the extra 10% of tokens the leaky arm trained on
-bought nothing. A naive first attempt that compared each model on its own val file reported
-**−1.448 nats (z = −70)**: a 10.4x overstatement. It is kept in `cross_eval.py` and documented,
-because the wrong number is the more instructive one.
+An earlier version of this measurement compared each model on its own validation file and reported
+-1.448 nats with z = -70. That number is mostly format matching rather than leakage, and it
+overstates the effect by about 10x. It is still in the repository as `cross_eval.py`, labelled as a
+worked example of the wrong measurement.
 
-## 4. KV cache
+## baselines
 
-Greedy outputs are token-identical with and without the cache (`tests/test_pipeline.py` asserts
-it). Cache is 2.0 MB at batch 1 / 512 context / bf16.
+Cross-entropy on the same clean validation tokens:
 
-| batch | naive | cached | speedup |
+| model | cross-entropy | perplexity | context |
 |---|---|---|---|
-| 1 | 518.6 tok/s | 544.2 tok/s | **1.05x** |
-| 8 | 1,732 tok/s | 4,777 tok/s | **2.76x** |
+| unigram (token frequencies) | 6.03 | 415 | none |
+| bigram (previous token) | 3.96 | 53 | one token |
+| this model | 2.74 | 15.4 | up to 512 |
 
-At batch 1, per-token overhead dominates and caching buys almost nothing; batching is what makes
-it pay. Both numbers are reported because either alone is misleading.
+The model removes 54.6% of the unigram's loss and 31.0% of the bigram's. That is real structure
+learning, and unremarkable for 4.3M parameters.
 
-![kv](plots/kv_cache_latency.png)
+## KV cache
 
-## 5. Reproducibility
+Cached decoding produces token-identical greedy output to uncached decoding, which
+`tests/test_pipeline.py` asserts. Over 500 generated tokens the uncached path goes from about 1.7ms
+to 8.2ms per token, and the cached path stays near 1.6ms.
 
-Two independent reruns (fresh download, fresh tokenizer): arm-to-arm gap **0.1405 → 0.1402**, a
-drift of **0.0003 nats**, against per-arm drift of ~0.002. GPU kernels are not bit-reproducible,
-so the headline gap is not seed noise.
+![per-token latency against sequence position, naive and cached](plots/kv_cache_latency.png)
 
-## 6. Limitations, stated plainly
+The aggregate speedup figure is not reliable yet. Repeated benchmarks gave 1.05x, 1.34x, 1.55x and
+2.76x at different batch sizes because the harness timed the two implementations one after the
+other with no warm-up, so the arm that ran second was penalised. `benchmark.py` now warms up,
+interleaves the arms and reports a median, and it prints a warning when an arm varies by more than
+1.5x. The repository does not quote a speedup until that is rerun.
 
-One model size (4.3M), one token budget (20M), one seed for the reported arms. The effect should
-grow with capacity and training length — untested here. No human evaluation; cross-entropy is the
-only quality metric. A streaming/sharded corpus could leak in ways these three detectors miss.
+## limitations
 
-Full numbers and method: **[`results/RESULTS.md`](results/RESULTS.md)**.
+One seed for the reported training arms, one model size, one token budget of 20M. The effect should
+grow with model size and training length, and that is untested here. The measurement is
+cross-entropy only, with no human evaluation. All three contamination detectors assume the whole
+dataset is on disk, so a streaming or sharded corpus could leak in ways they would miss.
 
----
+`CANONICAL.md` holds the number list. Where a figure appears elsewhere and disagrees, that file
+wins. `EXPLAIN.md` is a plain-language version written for someone who has not read the code.
 
-## Reproducing
+## reproducing
 
-```bash
+```
 pip install -r requirements.txt
-python tests/test_pipeline.py          # 11/11
+python tests/test_pipeline.py
 
 python download_data.py --num-stories 100000
 python prepare_data.py --pipeline clean --n-stories 100000 --only-split-text
@@ -119,46 +126,47 @@ python tokenizer_fixed.py --vocab-size 4000
 python prepare_data.py --pipeline clean --n-stories 100000
 python prepare_data.py --pipeline leaky --n-stories 100000
 
-python contamination.py                                            # sections 1 + 2
+python contamination.py
 
-python train.py --run leaky --n_layer 4 --n_embd 256 --n_head 4 --vocab_size 4000 \
-    --block_size 512 --tokens-seen 20000000 --eval-every-tokens 2000000
-python train.py --run clean --n_layer 4 --n_embd 256 --n_head 4 --vocab_size 4000 \
-    --block_size 512 --tokens-seen 20000000 --eval-every-tokens 2000000
+python train.py --run leaky --n_layer 4 --n_embd 256 --n_head 4 --vocab_size 4000 --block_size 512 --tokens-seen 20000000 --eval-every-tokens 2000000
+python train.py --run clean --n_layer 4 --n_embd 256 --n_head 4 --vocab_size 4000 --block_size 512 --tokens-seen 20000000 --eval-every-tokens 2000000
 
-python cross_eval_controlled.py --num-stories 2000 --split train   # section 3
+python cross_eval_controlled.py --num-stories 2000 --split train
 python cross_eval_controlled.py --num-stories 2000 --split val --out results/cross_eval_controlled_val.json
-python benchmark.py --checkpoint checkpoints/clean/latest.pt --new-tokens 500 --repeats 5 --batch-size 1
-python benchmark.py --checkpoint checkpoints/clean/latest.pt --new-tokens 500 --repeats 5 --batch-size 8
+python baseline.py --vocab-size 4000 --model-val-loss 2.7355
 
-python generate.py --prompt "Once upon a time, a little fox"   # see it write
-python make_plots.py && python make_headline.py
+python make_plots.py
+python make_headline.py
 ```
 
-`RERUN.ps1` runs all of it on Windows. `RUN.md` has the step-by-step and the failure modes.
+On Windows, `RERUN.ps1` runs the sequence. `RUN.md` has the step-by-step version and the failure
+modes I hit.
 
-## Files
+## files
 
 | file | role |
 |---|---|
-| `download_data.py` | preserves story boundaries (`<\|endoftext\|>`-separated) |
-| `prepare_data.py` | builds both pipelines: `--pipeline leaky \| clean` |
-| `tokenizer_fixed.py` | byte-level BPE that round-trips (asserted) |
+| `download_data.py` | writes stories separated by an end-of-story token, keeping paragraph breaks |
+| `prepare_data.py` | builds either pipeline with `--pipeline leaky` or `--pipeline clean` |
+| `tokenizer_fixed.py` | byte-level BPE over the full 256 byte alphabet, with a round-trip assertion |
 | `model.py` | transformer, naive sampler, KV-cached sampler |
-| `train.py` | identical-seed runs, matched on tokens seen |
-| `generate.py` | make the trained model write a story |
-| `contamination.py` | source leakage, verbatim overlap, EOS density |
-| `cross_eval_controlled.py` | the controlled 2×2 + difference-in-differences |
-| `cross_eval.py` | the naive version, kept as a cautionary example |
-| `benchmark.py` | naive vs cached, correctness-gated |
+| `train.py` | two arms with identical configuration, matched on tokens seen |
+| `contamination.py` | source leakage, verbatim overlap, end-of-story token density |
+| `cross_eval_controlled.py` | the controlled 2x2 comparison and the difference-in-differences |
+| `cross_eval.py` | the naive version, kept as a worked example of the wrong measurement |
+| `baseline.py` | unigram and bigram floors |
+| `benchmark.py` | cached against uncached decoding |
+| `generate.py` | sample from a checkpoint |
 | `make_plots.py`, `make_headline.py` | figures |
-| `tests/test_pipeline.py` | 11 tests that catch every bug above |
+| `tests/test_pipeline.py` | 11 tests |
 
-## Model, honestly described
+## what this is not
 
-Hand-written transformer: pre-norm blocks, GELU MLP, learned positional embeddings, weight-tied
-output. **Not** "from scratch" in the strict sense — `tokenizers`, HF `datasets`,
-`F.scaled_dot_product_attention` and `torch.optim.AdamW` are off-the-shelf. 4,305,408 parameters
-(asserted by a test).
+Not an assistant and not instruction-following. Prompt it with something unlike a children's story
+and the output degrades. It repeats itself after about a paragraph.
 
-Expect repetition and plot drift. It is a 4.3M model on a toy corpus; it is not an assistant.
+The transformer is written by hand. The tokenizer, the dataset loader, the attention kernel and the
+optimiser are off-the-shelf, so "from scratch" overstates it. What is hand-written is the module
+code and the experiment.
+
+MIT licence.
